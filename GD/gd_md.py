@@ -2,6 +2,8 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 import matplotlib.pyplot as plt
+import matplotlib.ticker as ticker
+from mpl_toolkits.mplot3d import Axes3D
 import pandas as pd
 import numpy as np
 import os
@@ -165,10 +167,14 @@ def train_model(
         batch_size=256,
         iterations=5000,
         lr=1e-3,
-        lambda_ic=10,
-        lambda_ir=5,
+        rho_ic=1,
+        rho_ir=1,
         use_mechanism=True,
 ):
+
+    lambda_ic_vec = torch.zeros(n_bidders, device=device)
+    lambda_ir_vec = torch.zeros(n_bidders, device=device)
+
     bidder = BidderNet().to(device)
     mech = PerturbationNet(n_bidders).to(device) if use_mechanism else None
     params = list(bidder.parameters())
@@ -188,14 +194,23 @@ def train_model(
         welfare = utils.sum(dim=1).mean()
         regrets = compute_regret(vals, bids, mech)
         regret_loss = regrets.mean()
-        mean_utils = utils.mean(dim=0)
-        ir_violation = torch.clamp(-mean_utils, min=0).sum()
 
-        loss = -welfare + lambda_ic * regret_loss + lambda_ir * ir_violation
+        mean_regret = regrets.mean(dim=0)
+        mean_utils = utils.mean(dim=0)
+        ir_violation = torch.clamp(-mean_utils, min=0)
+        # Augmented Lagrangian terms
+        ic_term = (lambda_ic_vec * mean_regret).sum() + 0.5 * rho_ic * (mean_regret ** 2).sum()
+        ir_term = (lambda_ir_vec * ir_violation).sum() + 0.5 * rho_ir * (ir_violation ** 2).sum()
+
+        loss = -welfare + ic_term + ir_term
 
         opt.zero_grad()
         loss.backward()
         opt.step()
+
+        with torch.no_grad():
+          lambda_ic_vec += rho_ic * mean_regret
+          lambda_ir_vec += rho_ir * ir_violation
 
         welfare_hist.append(welfare.item())
         regret_hist.append(regret_loss.item())
@@ -210,10 +225,10 @@ def train_model(
 ########################################
 
 print("Training with perturbation")
-bidder_pert, mech, welfare_p, regret_p = train_model(lambda_ic=10, lambda_ir=5, use_mechanism=True)
+bidder_pert, mech, welfare_p, regret_p = train_model(rho_ic=1, rho_ir=1, use_mechanism=True)
 
 print("Training baseline")
-bidder_base, _, welfare_b, regret_b = train_model(lambda_ic=10, lambda_ir=5, use_mechanism=False)
+bidder_base, _, welfare_b, regret_b = train_model(rho_ic=1, rho_ir=1, use_mechanism=False)
 
 welfare_p_ = pd.Series(welfare_p)
 welfare_b_ = pd.Series(welfare_b)
@@ -241,7 +256,7 @@ plt.show()
 
 plt.figure()
 start_idx = 0
-end_idx = 4500
+end_idx = 5000
 x_axis = np.arange(start_idx, end_idx)
 
 regret_p_ = pd.Series(regret_p)
@@ -285,9 +300,6 @@ plt.legend()
 plt.savefig("bid_ratios.png")
 plt.show()
 
-import matplotlib.ticker as ticker
-from mpl_toolkits.mplot3d import Axes3D # Necessary for 3D plots
-
 def plot_mechanism_surface(mech, n_points=50):
     if mech is None:
         print("No mechanism to plot.")
@@ -317,6 +329,7 @@ def plot_mechanism_surface(mech, n_points=50):
     ax.ticklabel_format(style='sci', axis='z', scilimits=(0,0))
     ax.invert_xaxis()
     fig.colorbar(surf, ax=ax, shrink=0.5, aspect=10, pad=0.1)
+
     plt.tight_layout()
     plt.savefig("perturbation.png", dpi=300)
     plt.show()
